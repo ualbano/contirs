@@ -296,7 +296,7 @@ async fn recreate(
         .await
         .context("Failed to start container")?;
 
-    if let Err(e) = wait_for_ready(docker, &created.id, info, startup_timeout).await {
+    if let Err(e) = wait_for_ready(docker, &created.id, startup_timeout).await {
         // Force-remove so the name is freed even if the container is still running.
         let _ = docker
             .remove_container(
@@ -334,6 +334,10 @@ fn build_config(info: &ContainerInspectResponse, image: &str) -> Result<Config<S
         open_stdin: cfg.open_stdin,
         stop_signal: cfg.stop_signal.clone(),
         stop_timeout: cfg.stop_timeout,
+        // A healthcheck defined at container level (docker run --health-cmd, or the
+        // `healthcheck:` key in a compose file) is not part of the image. If it is not
+        // copied here, the recreated container has no health status at all.
+        healthcheck: cfg.healthcheck.clone(),
         exposed_ports: cfg.exposed_ports.clone(),
         volumes: cfg.volumes.clone(),
         host_config: info.host_config.clone(),
@@ -350,13 +354,16 @@ fn startup_timeout_from_labels(labels: Option<&HashMap<String, String>>) -> Dura
         .unwrap_or(DEFAULT_STARTUP_TIMEOUT)
 }
 
-async fn wait_for_ready(
-    docker: &Docker,
-    id: &str,
-    info: &ContainerInspectResponse,
-    timeout: Duration,
-) -> Result<()> {
-    if !container_has_healthcheck(info) {
+async fn wait_for_ready(docker: &Docker, id: &str, timeout: Duration) -> Result<()> {
+    // Decide based on the *new* container: only it can report a health status. The old
+    // container's config says nothing about whether the new one will have a healthcheck.
+    let new_info = docker
+        .inspect_container(id, None::<InspectContainerOptions>)
+        .await
+        .context("Failed to inspect new container")?;
+
+    if !container_has_healthcheck(&new_info) {
+        info!("Container has no healthcheck — waiting {}s, then checking it is still running", timeout.as_secs());
         tokio::time::sleep(timeout).await;
         return check_still_running(docker, id).await;
     }
